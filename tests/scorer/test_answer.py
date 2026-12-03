@@ -1,9 +1,92 @@
+import re
 import textwrap
 
 import pytest
 from test_helpers.utils import simple_task_state
 
-from inspect_ai.scorer import CORRECT, INCORRECT, Target, answer
+from inspect_ai.scorer import CORRECT, INCORRECT, AnswerPattern, Target, answer, pattern
+
+LINE_CASES = [
+    ("ANSWER: 42", "42"),
+    ("answer: Yes", "Yes"),
+    ("AnSwEr : Yes", "Yes"),
+    ("ANſWER: Yes", "Yes"),
+    ("ANSWER\n:\n42", "42"),
+    ("ANSWER:\nThis is a whole new line", "This is a whole new line"),
+    ("ANSWER: forty  two \t", "forty  two \t"),
+    ("ANSWER: 42 ", "42 "),
+    ("ANSWER: 42\t", "42\t"),
+    ("ANSWER: 42\r\n", "42\r"),
+    ("ANSWER: 42\n \t\n", "42"),
+    ("ANSWER:\u00a042\u2003", "42\u2003"),
+    ("ANSWER: first\nANSWER: second", "second"),
+    ("ANSWER: first ANSWER: second", "first ANSWER: second"),
+    ("ANSWER:\nANSWER: second", "ANSWER: second"),
+    ("Unprefixed text. ANSWER: 42", "42"),
+    ("NOANSWER: 42", "42"),
+    ("ANSWER: 42\nMore text", None),
+    ("ANSWER: \nMore text\nAnother line", None),
+    ("ANSWER: first\nANSWER:", None),
+    ("ANSWER: ", " "),
+    ("ANSWER: \t\n", "\t"),
+    ("ANSWER: \n\t\n\n", "\t"),
+    ("ANSWER: \n\n", " "),
+    ("ANSWER:\n", None),
+    ("ANSWER:", None),
+    ("An answer without a colon", None),
+    ("", None),
+    (" \t\n", None),
+]
+
+
+@pytest.mark.parametrize("completion,expected", LINE_CASES)
+@pytest.mark.parametrize("ignore_case", [False, True])
+@pytest.mark.parametrize("match_all", [False, True])
+async def test_line_preserves_regex_semantics(
+    completion: str, expected: str | None, ignore_case: bool, match_all: bool
+) -> None:
+    # A separate copy pins the previous capture and score contract. The extra
+    # empty group makes the oracle use the general regex scorer path.
+    legacy = r"(?i)ANSWER\s*:\s*([^\n]+)\s*\Z"
+    match = re.search(legacy, completion)
+    assert (match.group(1) if match else None) == expected
+    public_match = re.search(AnswerPattern.LINE, completion)
+    assert (public_match.group(1) if public_match else None) == expected
+
+    state = simple_task_state(model_output=completion)
+    for target_text in [expected if expected is not None else "42", "yes", "other"]:
+        target = Target(target_text)
+        reference = await pattern(legacy + "(?:)", ignore_case, match_all)(
+            state, target
+        )
+        result = await pattern(AnswerPattern.LINE, ignore_case, match_all)(
+            state, target
+        )
+        assert result is not None and reference is not None
+        assert result.model_dump() == reference.model_dump()
+        if ignore_case and not match_all:
+            answer_result = await answer("line")(state, target)
+            assert answer_result is not None
+            assert answer_result.model_dump() == reference.model_dump()
+
+
+async def test_line_avoids_backtracking_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_search = re.search
+
+    def checked_search(
+        regex: str | re.Pattern[str], text: str, flags: int = 0
+    ) -> re.Match[str] | None:
+        assert regex != AnswerPattern.LINE, "LINE must use the linear parser"
+        return original_search(regex, text, flags)
+
+    monkeypatch.setattr(re, "search", checked_search)
+    state = simple_task_state(model_output="ANSWER: \nMore text\nAnother line")
+    for scorer in [answer("line"), pattern(AnswerPattern.LINE)]:
+        result = await scorer(state, Target("42"))
+        assert result is not None
+        assert result.answer is None
+        assert result.value == INCORRECT
+        assert result.reason == "invalid_response_format"
 
 
 @pytest.mark.anyio

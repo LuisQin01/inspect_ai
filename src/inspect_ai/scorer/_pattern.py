@@ -1,6 +1,7 @@
 import re
 from typing import Any
 
+from inspect_ai._util.pattern import ANSWER_PATTERN_LINE, parse_answer_line
 from inspect_ai.solver._task_state import TaskState
 
 from ._common import no_response
@@ -74,19 +75,24 @@ def pattern(pattern: str, ignore_case: bool = True, match_all: bool = False) -> 
 
     async def score(state: TaskState, target: Target) -> Score:
         # extract the answer
-        match = re.search(
-            pattern, state.output.completion, re.IGNORECASE if ignore_case else 0
-        )
+        groups: tuple[str | Any, ...] | None
+        if pattern == ANSWER_PATTERN_LINE:
+            extracted = parse_answer_line(state.output.completion)
+            groups = (extracted,) if extracted is not None else None
+        else:
+            match = re.search(
+                pattern, state.output.completion, re.IGNORECASE if ignore_case else 0
+            )
+            groups = (match.groups() or (match.group(0),)) if match else None
 
         # Decided once, above the branch. A nullable pattern such as (.*) or
         # (\d*) MATCHES at position 0 of an empty string, so it takes the
-        # `if match` path below and would otherwise never reach the no-match
+        # matched-groups path below and would otherwise never reach the no-match
         # branch. That split one scorer three ways on three whitespace-only
         # completions, because `.` does not cross a newline.
         empty = no_response(state.output.completion or "")
 
-        if match:
-            groups = match.groups() or (match.group(0),)
+        if groups is not None:
             if match_all:
                 found_match = match_all_groups(
                     matches=groups, target=target, ignore_case=ignore_case
